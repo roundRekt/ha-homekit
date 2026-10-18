@@ -604,6 +604,17 @@ class HumidifierDehumidifier(HomeAccessory):
                 current_state = HC_STATE_HUMIDIFYING
             elif current_mode and current_mode not in ("dehumidify", "auto"):
                 current_state = HC_STATE_IDLE
+            elif current_mode == "auto":
+                target_humidity = attributes.get(HumidifierEntityStateAttribute.HUMIDITY)
+                current_humidity = attributes.get(HumidifierEntityStateAttribute.CURRENT_HUMIDITY)
+                if (
+                    isinstance(current_humidity, (int, float))
+                    and isinstance(target_humidity, (int, float))
+                    and current_humidity <= target_humidity
+                ):
+                    current_state = HC_STATE_IDLE
+                else:
+                    current_state = HC_STATE_DEHUMIDIFYING
             else:
                 current_state = HC_STATE_DEHUMIDIFYING
         else:
