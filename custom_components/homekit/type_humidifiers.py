@@ -18,12 +18,15 @@ from homeassistant.components.humidifier import (
     HumidifierEntityCapabilityAttribute,
     HumidifierEntityStateAttribute,
 )
+from homeassistant.components.sensor import SensorDeviceClass
 from homeassistant.const import (
     ATTR_ENTITY_ID,
     PERCENTAGE,
     SERVICE_TURN_OFF,
     SERVICE_TURN_ON,
     STATE_ON,
+    STATE_UNAVAILABLE,
+    STATE_UNKNOWN,
     EntityStateAttribute,
 )
 from homeassistant.core import (
@@ -39,18 +42,25 @@ from homeassistant.helpers.event import async_track_state_change_event
 from .accessories import TYPES, HomeAccessory
 from .const import (
     CHAR_ACTIVE,
+    CHAR_AIR_QUALITY,
     CHAR_CURRENT_HUMIDIFIER_DEHUMIDIFIER,
     CHAR_CURRENT_HUMIDITY,
     CHAR_DEHUMIDIFIER_THRESHOLD_HUMIDITY,
     CHAR_HUMIDIFIER_THRESHOLD_HUMIDITY,
+    CHAR_NAME,
+    CHAR_PM25_DENSITY,
     CHAR_ROTATION_SPEED,
     CHAR_TARGET_HUMIDIFIER_DEHUMIDIFIER,
+    CONF_LINKED_FAN_ENTITY,
     CONF_LINKED_HUMIDITY_SENSOR,
+    CONF_LINKED_PM25_SENSOR,
     PROP_MAX_VALUE,
     PROP_MIN_STEP,
     PROP_MIN_VALUE,
+    SERV_AIR_QUALITY_SENSOR,
     SERV_HUMIDIFIER_DEHUMIDIFIER,
 )
+from .util import convert_to_float, density_to_air_quality
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -58,7 +68,7 @@ HC_AUTO = 0
 HC_HUMIDIFIER = 1
 HC_DEHUMIDIFIER = 2
 
-CONF_LINKED_FAN_ENTITY = "linked_fan_entity"
+IGNORED_STATES = {STATE_UNAVAILABLE, STATE_UNKNOWN}
 
 HC_HASS_TO_HOMEKIT_DEVICE_CLASS = {
     HumidifierDeviceClass.HUMIDIFIER: HC_HUMIDIFIER,
@@ -136,6 +146,23 @@ class HumidifierDehumidifier(HomeAccessory):
             SERV_HUMIDIFIER_DEHUMIDIFIER, self.chars
         )
 
+        # Look for linked PM2.5 sensor (for air quality monitoring)
+        self.linked_pm25_sensor = self._find_linked_pm25(state)
+        self.char_pm25_density = None
+        self.char_air_quality = None
+        if self.linked_pm25_sensor:
+            pm25_serv = self.add_preload_service(
+                SERV_AIR_QUALITY_SENSOR,
+                [CHAR_AIR_QUALITY, CHAR_NAME, CHAR_PM25_DENSITY],
+            )
+            serv_humidifier_dehumidifier.add_linked_service(pm25_serv)
+            self.char_pm25_density = pm25_serv.configure_char(
+                CHAR_PM25_DENSITY, value=0
+            )
+            self.char_air_quality = pm25_serv.configure_char(CHAR_AIR_QUALITY)
+            if pm25_state := states.get(self.linked_pm25_sensor):
+                self._async_update_current_pm25(pm25_state)
+
         # Current and target mode characteristics
         self.char_current_humidifier_dehumidifier = (
             serv_humidifier_dehumidifier.configure_char(
@@ -149,7 +176,7 @@ class HumidifierDehumidifier(HomeAccessory):
         available_modes = state.attributes.get(
             HumidifierEntityCapabilityAttribute.AVAILABLE_MODES
         ) or []
-        self._supports_auto = "auto" in available_modes or (
+        self._supports_auto = "auto" in available_modes or len(available_modes) > 1 or (
             self.linked_fan
             and states.get(self.linked_fan) is not None
             and "auto" in (states.get(self.linked_fan).attributes.get("preset_modes") or [])
@@ -266,6 +293,43 @@ class HumidifierDehumidifier(HomeAccessory):
 
         return None
 
+    def _find_linked_pm25(self, state: State) -> str | None:
+        """Find a matching pm25 sensor entity for this humidifier."""
+        # 1. Config option: linked_pm25_sensor
+        if linked_pm25 := self.config.get(CONF_LINKED_PM25_SENSOR):
+            if self.hass.states.get(linked_pm25):
+                return linked_pm25
+
+        # 2. Match by entity_id: e.g. humidifier.xxx -> sensor.xxx_pm25
+        base_name = self.entity_id.split(".")[-1]
+        for candidate in (
+            f"sensor.{base_name}_pm25",
+            f"sensor.{base_name}_pm2_5",
+            f"sensor.{base_name}_pm25_density",
+        ):
+            if self.hass.states.get(candidate):
+                return candidate
+
+        # 3. Match by device_id in entity_registry
+        try:
+            ent_reg = er.async_get(self.hass)
+            if entity_entry := ent_reg.async_get(self.entity_id):
+                if entity_entry.device_id:
+                    for entry in er.async_entries_for_device(ent_reg, entity_entry.device_id):
+                        if entry.domain == "sensor" and not entry.disabled_by:
+                            if (
+                                entry.device_class == SensorDeviceClass.PM25
+                                or entry.original_device_class == SensorDeviceClass.PM25
+                                or "pm25" in entry.entity_id
+                                or "pm2_5" in entry.entity_id
+                            ):
+                                if self.hass.states.get(entry.entity_id):
+                                    return entry.entity_id
+        except Exception as ex:
+            _LOGGER.debug("%s: Error finding linked pm25 via registry: %s", self.entity_id, ex)
+
+        return None
+
     @callback
     @pyhap_callback  # type: ignore[untyped-decorator]
     @override
@@ -294,6 +358,16 @@ class HumidifierDehumidifier(HomeAccessory):
                 )
             )
 
+        if self.linked_pm25_sensor:
+            self._subscriptions.append(
+                async_track_state_change_event(
+                    self.hass,
+                    [self.linked_pm25_sensor],
+                    self.async_update_pm25_event,
+                    job_type=HassJobType.Callback,
+                )
+            )
+
         super().run()
 
     @callback
@@ -312,6 +386,40 @@ class HumidifierDehumidifier(HomeAccessory):
         if isinstance(percentage, (int, float)):
             if self.char_rotation_speed.value != percentage:
                 self.char_rotation_speed.set_value(percentage)
+
+    @callback
+    def async_update_pm25_event(
+        self, event: Event[EventStateChangedData]
+    ) -> None:
+        """Handle pm25 state change event listener callback."""
+        self._async_update_current_pm25(event.data["new_state"])
+
+    @callback
+    def _async_update_current_pm25(self, new_state: State | None) -> None:
+        """Handle linked pm25 sensor state change to update HomeKit value."""
+        if new_state is None or new_state.state in IGNORED_STATES:
+            return
+
+        if (
+            (current_pm25 := convert_to_float(new_state.state)) is None
+            or not self.char_pm25_density
+        ):
+            return
+
+        if self.char_pm25_density.value != current_pm25:
+            _LOGGER.debug(
+                "%s: Linked pm25 sensor %s changed to %d",
+                self.entity_id,
+                self.linked_pm25_sensor,
+                current_pm25,
+            )
+            self.char_pm25_density.set_value(current_pm25)
+
+        if self.char_air_quality:
+            air_quality = density_to_air_quality(current_pm25)
+            if self.char_air_quality.value != air_quality:
+                self.char_air_quality.set_value(air_quality)
+                _LOGGER.debug("%s: Set air_quality to %d", self.entity_id, air_quality)
 
     @callback
     def async_update_current_humidity_event(
@@ -485,6 +593,7 @@ class HumidifierDehumidifier(HomeAccessory):
         """Update state without rechecking the device features."""
         is_active = new_state.state == STATE_ON
         attributes = new_state.attributes
+        current_mode = attributes.get(HumidifierEntityStateAttribute.MODE)
 
         # Update active state
         self.char_active.set_value(is_active)
@@ -493,6 +602,8 @@ class HumidifierDehumidifier(HomeAccessory):
         if is_active:
             if self._hk_device_class == HC_HUMIDIFIER:
                 current_state = HC_STATE_HUMIDIFYING
+            elif current_mode and current_mode not in ("dehumidify", "auto"):
+                current_state = HC_STATE_IDLE
             else:
                 current_state = HC_STATE_DEHUMIDIFYING
         else:
@@ -501,8 +612,12 @@ class HumidifierDehumidifier(HomeAccessory):
 
         # Update target state
         if self._supports_auto:
-            current_mode = attributes.get(HumidifierEntityStateAttribute.MODE)
-            if current_mode == "auto":
+            if self._hk_device_class == HC_DEHUMIDIFIER:
+                is_auto_target = bool(current_mode and current_mode != "dehumidify")
+            else:
+                is_auto_target = bool(current_mode and current_mode not in ("humidify", "normal"))
+
+            if is_auto_target:
                 self.char_target_humidifier_dehumidifier.set_value(HC_AUTO)
             else:
                 self.char_target_humidifier_dehumidifier.set_value(self._hk_device_class)
@@ -523,3 +638,8 @@ class HumidifierDehumidifier(HomeAccessory):
                 speed = fan_state.attributes.get("percentage")
                 if isinstance(speed, (int, float)):
                     self.char_rotation_speed.set_value(speed)
+
+        # Update pm25 density if linked
+        if self.linked_pm25_sensor and self.char_pm25_density:
+            if pm25_state := self.hass.states.get(self.linked_pm25_sensor):
+                self._async_update_current_pm25(pm25_state)

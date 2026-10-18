@@ -1021,12 +1021,15 @@ class HomeKit:
                     CONF_LINKED_TEMPERATURE_SENSOR, current_temperature_sensor_entity_id
                 )
 
-        if domain == HUMIDIFIER_DOMAIN and (
-            current_humidity_sensor_entity_id := lookup.get(HUMIDITY_SENSOR)
-        ):
-            config[entity_id].setdefault(
-                CONF_LINKED_HUMIDITY_SENSOR, current_humidity_sensor_entity_id
-            )
+        if domain == HUMIDIFIER_DOMAIN:
+            if current_humidity_sensor_entity_id := lookup.get(HUMIDITY_SENSOR):
+                config[entity_id].setdefault(
+                    CONF_LINKED_HUMIDITY_SENSOR, current_humidity_sensor_entity_id
+                )
+            if current_pm25_sensor_entity_id := lookup.get(PM25_SENSOR):
+                config[entity_id].setdefault(
+                    CONF_LINKED_PM25_SENSOR, current_pm25_sensor_entity_id
+                )
 
     async def _async_set_device_info_attributes(
         self,

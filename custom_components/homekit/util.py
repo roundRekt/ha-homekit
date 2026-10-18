@@ -71,6 +71,7 @@ from .const import (
     CONF_LINKED_BATTERY_CHARGING_SENSOR,
     CONF_LINKED_BATTERY_SENSOR,
     CONF_LINKED_DOORBELL_SENSOR,
+    CONF_LINKED_FAN_ENTITY,
     CONF_LINKED_FILTER_CHANGE_INDICATION,
     CONF_LINKED_FILTER_LIFE_LEVEL,
     CONF_LINKED_HUMIDITY_SENSOR,
@@ -214,7 +215,12 @@ CAMERA_SCHEMA = BASIC_INFO_SCHEMA.extend(
 )
 
 HUMIDIFIER_SCHEMA = BASIC_INFO_SCHEMA.extend(
-    {probatio.Optional(CONF_LINKED_HUMIDITY_SENSOR): cv.entity_domain(SENSOR_DOMAIN)}
+    {
+        probatio.Optional(CONF_LINKED_HUMIDITY_SENSOR): cv.entity_domain(SENSOR_DOMAIN),
+        probatio.Optional(CONF_LINKED_PM25_SENSOR): cv.entity_domain(SENSOR_DOMAIN),
+        probatio.Optional(CONF_LINKED_FAN_ENTITY): cv.entity_domain(FAN_DOMAIN),
+        probatio.Optional("linked_fan"): cv.entity_domain(FAN_DOMAIN),
+    }
 )
 
 FAN_SCHEMA = BASIC_INFO_SCHEMA.extend(
