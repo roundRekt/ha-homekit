@@ -28,6 +28,7 @@ from homeassistant.const import (
     STATE_UNAVAILABLE,
     STATE_UNKNOWN,
     EntityStateAttribute,
+    UnitOfTemperature,
 )
 from homeassistant.core import (
     Event,
@@ -45,6 +46,7 @@ from .const import (
     CHAR_AIR_QUALITY,
     CHAR_CURRENT_HUMIDIFIER_DEHUMIDIFIER,
     CHAR_CURRENT_HUMIDITY,
+    CHAR_CURRENT_TEMPERATURE,
     CHAR_DEHUMIDIFIER_THRESHOLD_HUMIDITY,
     CHAR_HUMIDIFIER_THRESHOLD_HUMIDITY,
     CHAR_NAME,
@@ -54,13 +56,15 @@ from .const import (
     CONF_LINKED_FAN_ENTITY,
     CONF_LINKED_HUMIDITY_SENSOR,
     CONF_LINKED_PM25_SENSOR,
+    CONF_LINKED_TEMPERATURE_SENSOR,
     PROP_MAX_VALUE,
     PROP_MIN_STEP,
     PROP_MIN_VALUE,
     SERV_AIR_QUALITY_SENSOR,
     SERV_HUMIDIFIER_DEHUMIDIFIER,
+    SERV_TEMPERATURE_SENSOR,
 )
-from .util import convert_to_float, density_to_air_quality
+from .util import convert_to_float, density_to_air_quality, temperature_to_homekit
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -162,6 +166,21 @@ class HumidifierDehumidifier(HomeAccessory):
             self.char_air_quality = pm25_serv.configure_char(CHAR_AIR_QUALITY)
             if pm25_state := states.get(self.linked_pm25_sensor):
                 self._async_update_current_pm25(pm25_state)
+
+        # Look for linked Temperature sensor
+        self.linked_temperature_sensor = self._find_linked_temperature(state)
+        self.char_current_temperature = None
+        if self.linked_temperature_sensor:
+            temp_serv = self.add_preload_service(
+                SERV_TEMPERATURE_SENSOR,
+                [CHAR_NAME, CHAR_CURRENT_TEMPERATURE],
+            )
+            serv_humidifier_dehumidifier.add_linked_service(temp_serv)
+            self.char_current_temperature = temp_serv.configure_char(
+                CHAR_CURRENT_TEMPERATURE, value=0
+            )
+            if temp_state := states.get(self.linked_temperature_sensor):
+                self._async_update_current_temperature(temp_state)
 
         # Current and target mode characteristics
         self.char_current_humidifier_dehumidifier = (
@@ -330,6 +349,43 @@ class HumidifierDehumidifier(HomeAccessory):
 
         return None
 
+    def _find_linked_temperature(self, state: State) -> str | None:
+        """Find a matching temperature sensor entity for this humidifier."""
+        # 1. Config option: linked_temperature_sensor
+        if linked_temp := self.config.get(CONF_LINKED_TEMPERATURE_SENSOR):
+            if self.hass.states.get(linked_temp):
+                return linked_temp
+
+        # 2. Match by entity_id: e.g. humidifier.xxx -> sensor.xxx_temperature
+        base_name = self.entity_id.split(".")[-1]
+        for candidate in (
+            f"sensor.{base_name}_temperature",
+            f"sensor.{base_name}_temp",
+            f"sensor.{base_name}_indoor_temperature",
+        ):
+            if self.hass.states.get(candidate):
+                return candidate
+
+        # 3. Match by device_id in entity_registry
+        try:
+            ent_reg = er.async_get(self.hass)
+            if entity_entry := ent_reg.async_get(self.entity_id):
+                if entity_entry.device_id:
+                    for entry in er.async_entries_for_device(ent_reg, entity_entry.device_id):
+                        if entry.domain == "sensor" and not entry.disabled_by:
+                            if (
+                                entry.device_class == SensorDeviceClass.TEMPERATURE
+                                or entry.original_device_class == SensorDeviceClass.TEMPERATURE
+                                or "temperature" in entry.entity_id
+                                or "temp" in entry.entity_id
+                            ):
+                                if self.hass.states.get(entry.entity_id):
+                                    return entry.entity_id
+        except Exception as ex:
+            _LOGGER.debug("%s: Error finding linked temperature via registry: %s", self.entity_id, ex)
+
+        return None
+
     @callback
     @pyhap_callback  # type: ignore[untyped-decorator]
     @override
@@ -364,6 +420,16 @@ class HumidifierDehumidifier(HomeAccessory):
                     self.hass,
                     [self.linked_pm25_sensor],
                     self.async_update_pm25_event,
+                    job_type=HassJobType.Callback,
+                )
+            )
+
+        if self.linked_temperature_sensor:
+            self._subscriptions.append(
+                async_track_state_change_event(
+                    self.hass,
+                    [self.linked_temperature_sensor],
+                    self.async_update_temperature_event,
                     job_type=HassJobType.Callback,
                 )
             )
@@ -420,6 +486,39 @@ class HumidifierDehumidifier(HomeAccessory):
             if self.char_air_quality.value != air_quality:
                 self.char_air_quality.set_value(air_quality)
                 _LOGGER.debug("%s: Set air_quality to %d", self.entity_id, air_quality)
+
+    @callback
+    def async_update_temperature_event(
+        self, event: Event[EventStateChangedData]
+    ) -> None:
+        """Handle temperature state change event listener callback."""
+        self._async_update_current_temperature(event.data["new_state"])
+
+    @callback
+    def _async_update_current_temperature(self, new_state: State | None) -> None:
+        """Handle linked temperature sensor state change to update HomeKit value."""
+        if new_state is None or new_state.state in IGNORED_STATES:
+            return
+
+        if (
+            (current_temperature := convert_to_float(new_state.state)) is None
+            or not self.char_current_temperature
+        ):
+            return
+
+        unit = new_state.attributes.get(
+            EntityStateAttribute.UNIT_OF_MEASUREMENT, UnitOfTemperature.CELSIUS
+        )
+        current_temperature = temperature_to_homekit(current_temperature, unit)
+
+        if self.char_current_temperature.value != current_temperature:
+            _LOGGER.debug(
+                "%s: Linked temperature sensor %s changed to %.1f °C",
+                self.entity_id,
+                self.linked_temperature_sensor,
+                current_temperature,
+            )
+            self.char_current_temperature.set_value(current_temperature)
 
     @callback
     def async_update_current_humidity_event(
@@ -654,3 +753,8 @@ class HumidifierDehumidifier(HomeAccessory):
         if self.linked_pm25_sensor and self.char_pm25_density:
             if pm25_state := self.hass.states.get(self.linked_pm25_sensor):
                 self._async_update_current_pm25(pm25_state)
+
+        # Update temperature if linked
+        if self.linked_temperature_sensor and self.char_current_temperature:
+            if temp_state := self.hass.states.get(self.linked_temperature_sensor):
+                self._async_update_current_temperature(temp_state)

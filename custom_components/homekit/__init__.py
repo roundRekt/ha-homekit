@@ -1030,6 +1030,10 @@ class HomeKit:
                 config[entity_id].setdefault(
                     CONF_LINKED_PM25_SENSOR, current_pm25_sensor_entity_id
                 )
+            if current_temperature_sensor_entity_id := lookup.get(TEMPERATURE_SENSOR):
+                config[entity_id].setdefault(
+                    CONF_LINKED_TEMPERATURE_SENSOR, current_temperature_sensor_entity_id
+                )
 
     async def _async_set_device_info_attributes(
         self,

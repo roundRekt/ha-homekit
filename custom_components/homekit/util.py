@@ -218,6 +218,7 @@ HUMIDIFIER_SCHEMA = BASIC_INFO_SCHEMA.extend(
     {
         probatio.Optional(CONF_LINKED_HUMIDITY_SENSOR): cv.entity_domain(SENSOR_DOMAIN),
         probatio.Optional(CONF_LINKED_PM25_SENSOR): cv.entity_domain(SENSOR_DOMAIN),
+        probatio.Optional(CONF_LINKED_TEMPERATURE_SENSOR): cv.entity_domain(SENSOR_DOMAIN),
         probatio.Optional(CONF_LINKED_FAN_ENTITY): cv.entity_domain(FAN_DOMAIN),
         probatio.Optional("linked_fan"): cv.entity_domain(FAN_DOMAIN),
     }
