@@ -20,9 +20,9 @@ from .const import (
     CHAR_MUTE,
     CHAR_PROGRAMMABLE_SWITCH_EVENT,
     CONF_LINKED_DOORBELL_SENSOR,
+    CONF_SUPPORT_AUDIO,
     SERV_DOORBELL,
     SERV_SPEAKER,
-    SERV_STATELESS_PROGRAMMABLE_SWITCH,
 )
 from .util import state_changed_event_is_same_state
 
@@ -40,7 +40,6 @@ class HomeDoorbellAccessory(HomeAccessory):
         """Initialize an Accessory object with optional attached doorbell."""
         super().__init__(*args, **kwargs)
         self._char_doorbell_detected = None
-        self._char_doorbell_detected_switch = None
         linked_doorbell_sensor: str | None
         linked_doorbell_sensor = self.config.get(CONF_LINKED_DOORBELL_SENSOR)
         self.linked_doorbell_sensor = linked_doorbell_sensor
@@ -56,16 +55,9 @@ class HomeDoorbellAccessory(HomeAccessory):
             CHAR_PROGRAMMABLE_SWITCH_EVENT,
             value=0,
         )
-        serv_stateless_switch = self.add_preload_service(
-            SERV_STATELESS_PROGRAMMABLE_SWITCH
-        )
-        self._char_doorbell_detected_switch = serv_stateless_switch.configure_char(
-            CHAR_PROGRAMMABLE_SWITCH_EVENT,
-            value=0,
-            valid_values={"SinglePress": DOORBELL_SINGLE_PRESS},
-        )
-        serv_speaker = self.add_preload_service(SERV_SPEAKER)
-        serv_speaker.configure_char(CHAR_MUTE, value=0)
+        if self.config.get(CONF_SUPPORT_AUDIO):
+            serv_speaker = self.add_preload_service(SERV_SPEAKER)
+            serv_speaker.configure_char(CHAR_MUTE, value=0)
         self.async_update_doorbell_state(None, state)
 
     @ha_callback
@@ -102,7 +94,6 @@ class HomeDoorbellAccessory(HomeAccessory):
     ) -> None:
         """Handle link doorbell sensor state change to update HomeKit value."""
         assert self._char_doorbell_detected
-        assert self._char_doorbell_detected_switch
         state = new_state.state
         if state == STATE_ON or (
             self.doorbell_is_event
@@ -111,7 +102,6 @@ class HomeDoorbellAccessory(HomeAccessory):
             and state not in (STATE_UNKNOWN, STATE_UNAVAILABLE)
         ):
             self._char_doorbell_detected.set_value(DOORBELL_SINGLE_PRESS)
-            self._char_doorbell_detected_switch.set_value(DOORBELL_SINGLE_PRESS)
             _LOGGER.debug(
                 "%s: Set linked doorbell %s sensor to %d",
                 self.entity_id,
