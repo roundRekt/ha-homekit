@@ -1000,7 +1000,8 @@ class HomeKit:
                     CONF_LINKED_MOTION_SENSOR, motion_binary_sensor_entity_id
                 )
 
-        if domain in (CAMERA_DOMAIN, LOCK_DOMAIN):
+        has_camera = any(d == CAMERA_DOMAIN for d, _ in lookup)
+        if domain == CAMERA_DOMAIN or (domain == LOCK_DOMAIN and not has_camera):
             if doorbell_event_entity_id := lookup.get(DOORBELL_EVENT_SENSOR):
                 config[entity_id].setdefault(
                     CONF_LINKED_DOORBELL_SENSOR, doorbell_event_entity_id
