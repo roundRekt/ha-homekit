@@ -216,6 +216,11 @@ class Camera(HomeDoorbellAccessory, PyhapCamera):  # type: ignore[misc]
             options=options,
         )
 
+        if not config[CONF_SUPPORT_AUDIO]:
+            self.services = [
+                s for s in self.services if s.display_name != "Microphone"
+            ]
+
         self._char_motion_detected = None
         self.linked_motion_sensor: str | None = self.config.get(
             CONF_LINKED_MOTION_SENSOR
